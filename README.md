@@ -4,6 +4,26 @@ Hackintosh installation guide for ASUS ZenBook Pro Duo 15 OLED UX582
 <p>
 <img src="https://raw.githubusercontent.com/shiecldk/ASUS-ZenBook-Pro-Duo-15-OLED-UX582-Hackintosh/main/images/UX582.png" alt="UX582" class="center"></p>
 
+## What's included
+| Folder | Content |
+| ----------- | ----------- |
+| `EFI` | OpenCore 1.0.8 (DEBUG build) with the settings, drivers, and ACPI tables |
+| [Drivers](Drivers) | Source and patches of every driver that is not an official release |
+| [ACPI](ACPI) | Source of the changed ACPI tables |
+| [Software](Software) | Optional apps for the ScreenPad, the fans, the camera, and power readings |
+
+The drivers and settings were tested on a UX582LR with the i9-10980HK, BIOS 305, and macOS Tahoe 26.7.5. Before that, almost the same files ran on Ventura 13.7.8. The settings for older versions of macOS are still there, but have not been tried with this update. There is no Wi-Fi driver for Sequoia.
+
+
+## Before the first start
+1. Create your own serial numbers for `MacBookPro16,1` with [GenSMBIOS](https://github.com/corpnewt/GenSMBIOS) and put them into `PlatformInfo > Generic` in `config.plist`. The ones in the file are the same for everyone who downloads it.
+2. For sound on Tahoe, [add SimpleHDA](Drivers/README.md#sound-on-tahoe).
+3. If you have the i7-10870H, change the power limits in [PanelFirmware](Drivers/PanelFirmware) or turn that driver off.
+4. Keep a copy of your old EFI folder and try this one from a USB stick first.
+
+Before a macOS update, turn off `BTLEAdvFixup.kext` and `BlueToolFixup-Tahoe.kext` and restart. Both change Bluetooth's program in memory, and an update that checks the file [can fail](https://github.com/retropineaple/ForbiddenItlwm/blob/main/docs/INSTALL.md#before-a-macos-update). Turn them on again afterwards.
+
+
 ## License
 This repo is protected by GNU GPL license. Any commercial use of this project without authorization is strictively prohabited. Please refer to this repository when making any distribution.
 
@@ -35,22 +55,19 @@ This repo is protected by GNU GPL license. Any commercial use of this project wi
 
 ## ToDo List
 - [ ] Brightness auto adjustment with ambient sensor
-- [ ] Some other FN keys (FN+F10, fan control, switch main/secondary monitors, and disable secondary monitor)
-- [ ] Trackpad GPIO mode
-- [ ] Numpad
 - [ ] Thunderbolt 3 for eGPU (need more SSDT and DROM patches)
 
 
 ## Current progress
 
 ### What's working
-- [x] macOS Monterey
-- [x] macOS Big Sur
-- [x] macOS Catalina
-- [x] Intel UHD Graphics 630
+- [x] macOS Tahoe
+- [x] macOS Ventura
+- [x] macOS Monterey, Big Sur, and Catalina (with earlier versions of this EFI)
+- [x] Intel UHD Graphics 630, with H.264 and HEVC in hardware
 - [x] Intel WiFi 6 (speed could be slow on some very few routers)
 - [x] Intel bluetooth
-- [x] Internal stereo speaker
+- [x] Internal stereo speaker (Tahoe needs [SimpleHDA](Drivers/README.md#sound-on-tahoe))
 - [x] Internal microphone
 - [x] Combo audio jack
 - [x] Camera
@@ -58,28 +75,30 @@ This repo is protected by GNU GPL license. Any commercial use of this project wi
 - [x] CPU SpeedStep
 - [x] Main touchscreen
 - [x] Secondary ScreenPad Plus
-- [x] Brightness control (software brightness control workaround with <a href="https://github.com/alin23/Lunar/issues/398">Lunar</a>)
+- [x] Brightness control of both screens in hardware (the ScreenPad Plus with [ScreenPad Workspace](Software/ScreenPadWorkspace))
 - [x] Stylus pen (works on both screens without sense of pressure)
 - [x] Keyboard
-- [x] Trackpad
+- [x] Trackpad (GPIO mode)
+- [x] NumberPad (hold the top right corner of the trackpad for 1.5 seconds)
 - [x] FN keys for volume, brightness, keyboard backlight, and enable/disable trackpad
+- [x] Keys for the fans and the ScreenPad Plus (the camera key and the window swap key need [ScreenPad Workspace](Software/ScreenPadWorkspace))
+- [x] Fan modes and fan curves
 - [x] USB 3.2 Gen2 Type-A
 - [x] USB 3 Type-C
 - [x] USB 3 Type-C to DP/HDMI (only one port works due to macOS restriction)
 - [x] Thunderbolt 3 (only non-eGPU devices work for now)
 - [x] Power adaptor
-- [x] Sleep/wake
+- [x] Sleep/wake, also by closing and opening the lid
 - [x] iCloud
 - [x] Continuity
+
+Not tried on Tahoe yet: FN keys, combo audio jack, stylus pen, a monitor on USB-C, AirDrop, and Continuity Camera.
 
 ### What's not working for now
 - [ ] Nvidia RTX 3070 (won't work due to no driver in macOS)
 - [ ] HDMI port (routed to Nvidia RTX 3070; same as above)
-- [ ] Native brightness control with macOS CoreDisplay (need to port driver from Linux for display brightness control; check <a href="https://github.com/s-light/ASUS-ZenBook-Pro-Duo-UX581GV/tree/master/screen_brightness">s-light/ASUS-ZenBook-Pro-Duo-UX581GV</a>)
-- [ ] Ambient light sensor (same as above)
+- [ ] Ambient light sensor
 - [ ] Thunderbolt eGPU (WIP; need to work with DROM and SSDT)
-- [ ] Numpad (need to port driver from Linux; check <a href="https://github.com/mohamed-badaoui/asus-touchpad-numpad-driver">mohamed-badaoui/asus-touchpad-numpad-driver</a>)
-- [ ] Some other FN keys (WIP; check <a href="https://github.com/hieplpvip/AsusSMC">hieplpvip/AsusSMC</a>)
 
 ## HiDPI on ScreenPad Plus in macOS Ventura
 To enable HiDPI on the ScreenPad Plus in macOS Ventura:
@@ -113,4 +132,8 @@ ADA Address: Ae2tdPwUPEZMsWbd5xpjBD9rvurtkdPq4p7mPZMsmbcbTR1wAhsYkGVMGza</p>
 - Qonfused for developing and maintaining the project
 - [wern-apfel (as he complained here)](https://github.com/hieplpvip/AsusSMC/issues/108#issuecomment-1422929407) for some SSDTs for Qonfused's work
 - Rehabman
+- OpenIntelWireless and retropineaple for the Intel Wi-Fi and Bluetooth drivers
+- instinct457 for AuxDim
+- laobamac for SimpleHDA
+- TomHeaven for HoRNDIS
 - Many others
