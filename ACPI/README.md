@@ -1,6 +1,10 @@
-# ACPI sources
+# ACPI
 
-These tables were changed or added for BIOS 305 of the UX582LR. Do not use them with another laptop or BIOS without checking the names and offsets. `iasl FILE.dsl` compiles them.
+These tables belong to the UX582LR with BIOS 305. Do not use them with another laptop or BIOS without checking the names and offsets.
+
+## Changed for this laptop
+
+The sources are in this folder. `iasl FILE.dsl` compiles them.
 
 | Table | Use |
 |---|---|
@@ -11,3 +15,36 @@ These tables were changed or added for BIOS 305 of the UX582LR. Do not use them 
 | SSDT-NWAK | Turns the NVIDIA card off again after each wake, since the BIOS powers it up |
 | SSDT-SPLC | The ScreenPad key turns the screen back on at its last brightness |
 | SSDT-ALC294 | Speaker settings for CodecCommander. Both are off, since SpeakerInit sets the speakers up before macOS starts |
+
+## The other enabled tables
+
+`iasl -d FILE.aml` turns the file in `EFI/OC/ACPI` back into readable source.
+
+| Table | Use |
+|---|---|
+| SSDT-KBLC | Keyboard backlight |
+| SSDT-PNLF | Backlight device that macOS looks for |
+| SSDT-ALSD | Turns on the light sensor device. The sensor itself does not work yet |
+| SSDT-OC-XOSI | Answers the BIOS as Windows does, so that macOS gets the same devices |
+| SSDT-GPRW | Stops devices from waking the laptop right after it goes to sleep |
+| SSDT-PLUG | Power management of the processor |
+| SSDT-EC-USBX | USB power, also during sleep |
+| SSDT-RHUB | Hides the BIOS's USB ports, so that macOS uses the map in `USBPorts.kext` |
+| SSDT-AWAC | Turns the classic clock on in place of the newer one, which macOS cannot use |
+| SSDT-TB3, SSDT-DTGP | Thunderbolt 3. DTGP is a helper |
+| SSDT-ARTC, DMAC, FWHD, PMCR, SBUS-MCHC, XSPI | Devices that a real Mac has |
+
+All other tables in `EFI/OC/ACPI` are off.
+
+## Renames in `config.plist`
+
+A table can only replace a method of the BIOS after OpenCore has renamed the original.
+
+| Rename | For |
+|---|---|
+| `_Q0D`, `_Q0E`, `_Q0F`, `_Q12`, `_Q17`, `_Q18`, `_Q30`, `_Q31`, `_Q32`, `_Q73`, `_QD5` | The keys in SSDT-ATKD |
+| `SBFI` to `SBFG` in the trackpad's `_CRS` | SSDT-ETPD |
+| `NWAK` | SSDT-NWAK |
+| `GPRW` | SSDT-GPRW |
+| `_OSI` | SSDT-OC-XOSI |
+| `SAT0`, `HDAS`, `HECI`, `MEI` | Names that macOS expects |

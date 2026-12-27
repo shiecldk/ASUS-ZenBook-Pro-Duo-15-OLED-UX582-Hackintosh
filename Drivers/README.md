@@ -1,6 +1,10 @@
 # Drivers
 
-Most drivers in `EFI/OC` are official releases or have not changed since the last version. This page names the exact source of the others. Each one keeps its own license.
+This page names the source of every enabled driver in `EFI/OC`. Each one keeps its own license.
+
+## Changed or built from source
+
+Numbers in the source column are pull requests or issues at the original project.
 
 | Driver | Source | Why it differs |
 |---|---|---|
@@ -16,13 +20,31 @@ Most drivers in `EFI/OC` are official releases or have not changed since the las
 | ForbiddenItlwm 0.8.0 for Tahoe | [v0.8.0-alpha.2](https://github.com/retropineaple/ForbiddenItlwm/tree/v0.8.0-alpha.2) plus [ondemand](patches/ForbiddenItlwm-0.8.0-alpha.2-ondemand.patch) ([208](https://github.com/retropineaple/ForbiddenItlwm/pull/208)) and [late](patches/ForbiddenItlwm-0.8.0-alpha.2-late.patch) ([215](https://github.com/retropineaple/ForbiddenItlwm/issues/215)) | Lower ping, and a card that answers late still starts |
 | ForbiddenItlwm 0.8.0 for Ventura | The same version plus [load](patches/ForbiddenItlwm-0.8.0-alpha.2-load.patch) ([206](https://github.com/retropineaple/ForbiddenItlwm/pull/206)), [ondemand](patches/ForbiddenItlwm-0.8.0-alpha.2-ondemand.patch), and [cached](patches/ForbiddenItlwm-0.8.0-alpha.2-cached.patch) ([211](https://github.com/retropineaple/ForbiddenItlwm/pull/211)) | It did not load, and sending took almost twice the processor time |
 | AuxDim 0.4.0 | [main](https://github.com/instinct457/AuxDim) plus [4](https://github.com/instinct457/AuxDim/pull/4) and [5](https://github.com/instinct457/AuxDim/pull/5) | Hardware brightness of the OLED |
-| AsusSMC 1.4.1 | [7c64a35](https://github.com/Qonfused/AsusSMC/tree/7c64a35) plus [patch](patches/AsusSMC-1.4.1.patch) | Speeds of both fans, and a missing check at the start |
+| AsusSMC 1.4.1 | [7c64a35](https://github.com/Qonfused/AsusSMC/tree/7c64a35) plus [patch](patches/AsusSMC-1.4.1.patch), partly sent as [117](https://github.com/hieplpvip/AsusSMC/pull/117) | Speeds of both fans, and a missing check at the start |
 | HoRNDIS 9.3 | [tx-stall-and-checks](https://github.com/magnaprog/HoRNDIS/tree/tx-stall-and-checks), see [issue 10](https://github.com/TomHeaven/HoRNDIS/issues/10) | Possible crashes and stalled uploads. No phone has been tried yet |
 | NVMeFix 1.1.4 | [de71dd7](https://github.com/acidanthera/NVMeFix/tree/de71dd7), unchanged | Has a memory fix that is not in a release yet |
 | PanelFirmware 1.6.1 | [PanelFirmware](PanelFirmware) | New: ScreenPad brightness, fans, power limits, screens after sleep |
 | SpeakerInit.efi | [SpeakerInit](SpeakerInit) | New: Windows can leave the speakers switched off, and this turns them on before macOS starts |
 | AirportItlwm 2.4.0 for Ventura, off | [ux582/installed](https://github.com/magnaprog/itlwm/tree/ux582/installed) | Replaced by ForbiddenItlwm |
 | RTCMemoryFixup 1.0.7, off | [fix-excluded-write](https://github.com/magnaprog/RTCMemoryFixup/tree/fix-excluded-write): master plus [3](https://github.com/acidanthera/RTCMemoryFixup/pull/3) | A blocked write read the wrong address |
+
+## Official releases
+
+| Driver | Use |
+|---|---|
+| [Lilu](https://github.com/acidanthera/Lilu) 1.7.2 | Needed by most other drivers |
+| [VirtualSMC](https://github.com/acidanthera/VirtualSMC) 1.3.8 | The controller chip of a Mac |
+| [CPUFriend](https://github.com/acidanthera/CPUFriend) 1.3.0 | Processor power settings, from `CPUFriendDataProvider.kext` |
+| [CpuTscSync](https://github.com/acidanthera/CpuTscSync) 1.1.2 | Keeps the clocks of the cores in step |
+| [RestrictEvents](https://github.com/acidanthera/RestrictEvents) 1.1.6 | macOS updates in System Settings |
+| [BlueToolFixup](https://github.com/acidanthera/BrcmPatchRAM) 2.7.2 for Tahoe, 2.6.9 before | Bluetooth with macOS's own driver |
+| [BTLEAdvFixup](https://github.com/retropineaple/ForbiddenItlwm) 0.9.15 | AirDrop over Bluetooth, on Tahoe and Ventura |
+| [AirportItlwm](https://github.com/OpenIntelWireless/itlwm) 2.3.0 | Wi-Fi for the older versions of macOS and Sonoma |
+| [IntelBluetoothInjector and IntelBTPatcher](https://github.com/OpenIntelWireless/IntelBluetoothFirmware) 2.4.0 | Bluetooth on older versions of macOS |
+| [XHCI-unsupported](https://github.com/RehabMan/OS-X-USB-Inject-All) 0.9.2 | The USB controller of this chipset |
+| `USBPorts.kext` | The USB port map of this laptop |
+
+`AudioDxe`, `OpenCanopy`, `OpenHfsPlus`, `OpenRuntime`, and `CleanNvram` belong to [OpenCore 1.0.8](https://github.com/acidanthera/OpenCorePkg/releases/tag/1.0.8). `modGRUBShell` is from [grub-mod-setup_var](https://github.com/datasone/grub-mod-setup_var).
 
 ## Sound on Tahoe
 
