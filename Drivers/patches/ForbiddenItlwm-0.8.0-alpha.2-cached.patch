@@ -1,0 +1,13 @@
+diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+index 2e8a6b4..2d8ed58 100644
+--- a/itlwm/hal_iwx/ItlIwx.cpp
++++ b/itlwm/hal_iwx/ItlIwx.cpp
+@@ -3483,7 +3483,7 @@ bool allocDmaMemory2(bus_dma_tag_t tag, struct iwx_dma_info *dma, size_t size, i
+     UInt64 ofs = 0;
+     UInt32 numSegs = 1;
+     
+-    bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapInhibitCache, size, DMA_BIT_MASK(64));
++    bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, DMA_BIT_MASK(64));
+     
+     if (bmd == NULL) {
+         XYLog("%s alloc DMA memory failed.\n", __FUNCTION__);

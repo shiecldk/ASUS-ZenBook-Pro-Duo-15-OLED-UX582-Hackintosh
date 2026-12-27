@@ -1,0 +1,824 @@
+diff --git a/VoodooI2CHID/NumberPad.hpp b/VoodooI2CHID/NumberPad.hpp
+new file mode 100644
+index 0000000..00bf954
+--- /dev/null
++++ b/VoodooI2CHID/NumberPad.hpp
+@@ -0,0 +1,83 @@
++// Gesture rules for the ASUS NumberPad printed on some ELAN precision touchpads.
++// No kernel dependencies, so the same code runs in the kext and in a test.
++
++#ifndef NumberPad_hpp
++#define NumberPad_hpp
++
++#include <stdint.h>
++
++struct NumberPad {
++    static constexpr uint64_t Hold = 1500000000ULL;      // ns on the corner icon to switch
++    static constexpr uint64_t LongestTap = 500000000ULL; // ns
++    static constexpr int Slop = 80;                      // about 2.5 mm
++
++    struct Key { uint8_t usage; bool shift; };
++    enum class Phase : uint8_t { Idle, Held, Pass, Swallow };
++
++    bool on = false;
++    bool armed = false; // a finger rests on the corner icon
++    Phase phase = Phase::Idle;
++    int x = 0, y = 0;
++    uint64_t since = 0;
++
++    static bool corner(int x, int y) { return x >= 1592 && y < 200; }
++
++    static Key key(int x, int y) {
++        // = % backspace(2) / 7 8 9 divide / 4 5 6 times / 1 2 3 minus / 0 . enter plus
++        static const Key keys[20] = {
++            {0x67, false}, {0x22, true}, {0x2A, false}, {0x2A, false},
++            {0x5F, false}, {0x60, false}, {0x61, false}, {0x54, false},
++            {0x5C, false}, {0x5D, false}, {0x5E, false}, {0x55, false},
++            {0x59, false}, {0x5A, false}, {0x5B, false}, {0x56, false},
++            {0x62, false}, {0x63, false}, {0x58, false}, {0x57, false},
++        };
++        if (x < 80 || x >= 1712 || y < 200 || y >= 2420)
++            return {0, false};
++        return keys[(y - 200) * 5 / 2220 * 4 + (x - 80) * 4 / 1632];
++    }
++
++    // One full contact frame. Returns whether the frame should reach macOS. A single still finger is held
++    // back while the pad is lit, so a tap types and does not click. A slide becomes ordinary pointing.
++    bool frame(int contacts, bool button, int fx, int fy, uint64_t now, Key &typed) {
++        typed = {0, false};
++        if (!contacts) {
++            const Phase was = phase;
++            if (was == Phase::Held && now - since <= LongestTap)
++                typed = key(x, y);
++            phase = Phase::Idle;
++            armed = false;
++            return was == Phase::Idle || was == Phase::Pass;
++        }
++        const bool plain = contacts == 1 && !button;
++        if (phase == Phase::Idle) {
++            x = fx;
++            y = fy;
++            since = now;
++            armed = plain && corner(fx, fy);
++            phase = on && plain ? Phase::Held : Phase::Pass;
++        } else {
++            const int dx = fx - x, dy = fy - y;
++            if (!plain || dx > Slop || dx < -Slop || dy > Slop || dy < -Slop) {
++                armed = false;
++                if (phase == Phase::Held)
++                    phase = Phase::Pass;
++            }
++        }
++        return phase == Phase::Pass;
++    }
++
++    // The corner timer fired. The pad may send nothing while a finger rests, so this cannot wait for a frame.
++    bool held(uint64_t now) {
++        if (!armed || now - since < Hold)
++            return false;
++        armed = false;
++        on = !on;
++        if (phase == Phase::Held)
++            phase = Phase::Swallow;
++        return true;
++    }
++
++    void reset() { *this = NumberPad(); }
++};
++
++#endif /* NumberPad_hpp */
+diff --git a/VoodooI2CHID/VoodooI2CHIDDevice.cpp b/VoodooI2CHID/VoodooI2CHIDDevice.cpp
+index 9a4edbb..4d48af5 100644
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.cpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.cpp
+@@ -122,11 +122,14 @@ IOReturn VoodooI2CHIDDevice::getHIDDescriptorAddress() {
+ void VoodooI2CHIDDevice::getInputReport() {
+     IOBufferMemoryDescriptor* buffer;
+     IOReturn ret;
++    int return_size;
+     unsigned char* report = (unsigned char *)IOMalloc(hid_descriptor.wMaxInputLength);
+ 
+-    api->readI2C(report, hid_descriptor.wMaxInputLength);
++    // A failed read leaves whatever was in the memory before, often the previous report
++    if (api->readI2C(report, hid_descriptor.wMaxInputLength) != kIOReturnSuccess)
++        goto exit;
+ 
+-    int return_size = report[0] | report[1] << 8;
++    return_size = report[0] | report[1] << 8;
+ 
+     if (!return_size) {
+         // IOLog("%s::%s Device sent a 0-length report\n", getName(), name);
+@@ -247,12 +250,7 @@ VoodooI2CHIDDevice* VoodooI2CHIDDevice::probe(IOService* provider, SInt32* score
+ }
+ 
+ void VoodooI2CHIDDevice::releaseResources() {
+-    if (command_gate) {
+-        command_gate->disable();
+-        work_loop->removeEventSource(command_gate);
+-        OSSafeReleaseNULL(command_gate);
+-    }
+-
++    // The interrupt handlers use the command gate, so remove them first.
+     stopInterrupt();
+ 
+     if (interrupt_simulator) {
+@@ -265,6 +263,12 @@ void VoodooI2CHIDDevice::releaseResources() {
+         OSSafeReleaseNULL(interrupt_source);
+     }
+ 
++    if (command_gate) {
++        command_gate->disable();
++        work_loop->removeEventSource(command_gate);
++        OSSafeReleaseNULL(command_gate);
++    }
++
+     if (work_loop) {
+         OSSafeReleaseNULL(work_loop);
+     }
+@@ -506,6 +510,7 @@ bool VoodooI2CHIDDevice::start(IOService* provider) {
+     if (!super::start(provider))
+         return false;
+ 
++    has_input_reports = hasInputReports();
+     ready_for_input = true;
+ 
+     setProperty("VoodooI2CServices Supported", kOSBooleanTrue);
+@@ -583,7 +588,39 @@ OSString* VoodooI2CHIDDevice::newManufacturerString() const {
+     return OSString::withCString("Apple");
+ }
+ 
++bool VoodooI2CHIDDevice::hasInputReports() const {
++    OSData* descriptor = OSDynamicCast(OSData, getProperty(kIOHIDReportDescriptorKey));
++    if (!descriptor)
++        return true;
++
++    const UInt8* bytes = static_cast<const UInt8*>(descriptor->getBytesNoCopy());
++    UInt32 length = descriptor->getLength();
++
++    for (UInt32 i = 0; i < length;) {
++        UInt8 prefix = bytes[i];
++
++        if (prefix == 0xFE) {  // Long item: the next byte is the data size
++            if (i + 1 >= length)
++                break;
++            i += 3 + bytes[i + 1];
++            continue;
++        }
++
++        if ((prefix & 0xFC) == 0x80)  // Main item, Input tag
++            return true;
++
++        UInt8 size = prefix & 0x03;
++        i += 1 + (size == 3 ? 4 : size);
++    }
++
++    return false;
++}
++
+ void VoodooI2CHIDDevice::simulateInterrupt(OSObject* owner, IOTimerEventSource* timer) {
++    // Nothing to poll for. A reset on resume still needs polling to see the device acknowledge it.
++    if (ready_for_input && !has_input_reports && !(quirks & I2C_HID_QUIRK_RESET_ON_RESUME))
++        return;
++
+     AbsoluteTime prev_time = last_multi_touch_event;
+     if (awake) {
+         VoodooI2CHIDDevice::getInputReport();
+diff --git a/VoodooI2CHID/VoodooI2CHIDDevice.hpp b/VoodooI2CHID/VoodooI2CHIDDevice.hpp
+index e720658..112edfc 100644
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.hpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.hpp
+@@ -152,6 +152,12 @@ class EXPORT VoodooI2CHIDDevice : public IOHIDDevice {
+ 
+     VoodooI2CHIDDevice* probe(IOService* provider, SInt32* score) override;
+ 
++    /* Checks the report descriptor for Input items
++     *
++     * @return *true* if the device can send input reports or its descriptor is unavailable, *false* otherwise
++     */
++    bool hasInputReports() const;
++
+     /* Run during the <IOHIDDevice::start> routine
+      * @provider The provider which we have matched against
+      *
+@@ -289,6 +295,7 @@ class EXPORT VoodooI2CHIDDevice : public IOHIDDevice {
+     IOTimerEventSource* interrupt_simulator;
+     IOInterruptEventSource* interrupt_source;
+     bool ready_for_input;
++    bool has_input_reports = true;
+     bool* reset_event;
+     bool is_interrupt_started = false;
+     UInt32 quirks = 0;
+diff --git a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+index de0099d..d832612 100644
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+@@ -7,6 +7,11 @@
+ //
+ 
+ #include "VoodooI2CMultitouchHIDEventDriver.hpp"
++
++#ifdef VOODOOI2CHID_REPLAY
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOUserClient.h>
++#endif
+ #include <IOKit/IOCommandGate.h>
+ #include <IOKit/hid/IOHIDInterface.h>
+ #include <IOKit/usb/USBSpec.h>
+@@ -21,6 +26,8 @@
+ #define super IOHIDEventService
+ OSDefineMetaClassAndStructors(VoodooI2CMultitouchHIDEventDriver, IOHIDEventService);
+ 
++UInt64 VoodooI2CMultitouchHIDEventDriver::last_three_finger_time = 0;
++
+ AbsoluteTime last_multi_touch_event = 0;
+ 
+ static int scientific_pow(UInt32 significand, UInt32 base, SInt32 exponent) {
+@@ -57,6 +64,9 @@ bool VoodooI2CMultitouchHIDEventDriver::willTerminate(IOService* provider, IOOpt
+ }
+ 
+ void VoodooI2CMultitouchHIDEventDriver::forwardReport(VoodooI2CMultitouchEvent event, AbsoluteTime timestamp) {
++    if (event.contact_count >= 3)
++        absolutetime_to_nanoseconds(timestamp, &last_three_finger_time);
++
+     if (multitouch_interface)
+         multitouch_interface->handleInterruptReport(event, timestamp);
+ }
+@@ -142,29 +152,8 @@ void VoodooI2CMultitouchHIDEventDriver::handleDigitizerReport(AbsoluteTime times
+     if (!wrapper)
+         return;
+ 
+-    UInt8 finger_count = digitiser.fingers->getCount();
+-    
+-    if (finger_count) {
+-        // Check if we are sending the report to the right wrapper, 99% of the time, `digitiser.current_report - 1` will
+-        // be the correct index but in rare circumstances, it won't be so we should ensure we have the right index
+-    
+-        if (!wrapper->first_identifier)
+-            return;
+-    
+-        UInt8 first_identifier = wrapper->first_identifier->getValue() ? wrapper->first_identifier->getValue() : 0;
+-    
+-        // Round up the result of division
+-        // This is equivalent to ceil(1.0f * (first_identifer + 1) / finger_count) - 1
+-        UInt8 actual_index = (first_identifier + finger_count) / finger_count - 1;
+-    
+-        if (actual_index != digitiser.current_report - 1) {
+-            wrapper = OSDynamicCast(VoodooI2CHIDTransducerWrapper, digitiser.wrappers->getObject(actual_index));
+-            if (!wrapper) {
+-                // Fall back to the original wrapper
+-                wrapper = OSDynamicCast(VoodooI2CHIDTransducerWrapper, digitiser.wrappers->getObject(digitiser.current_report - 1));
+-            }
+-        }
+-    }
++    // Store fingers in the order they arrive. A contact identifier names a finger until it lifts and
++    // is not an index: with IDs {1, 2}, indexing by it leaves slot 0 stale and loses a finger.
+ 
+     for (int i = 0; i < wrapper->transducers->getCount(); i++) {
+         VoodooI2CDigitiserTransducer* transducer = OSDynamicCast(VoodooI2CDigitiserTransducer, wrapper->transducers->getObject(i));
+@@ -200,6 +189,8 @@ void VoodooI2CMultitouchHIDEventDriver::handleDigitizerReport(AbsoluteTime times
+         IOHIDElement* element = OSDynamicCast(IOHIDElement, stylus->collection->getChildElements()->getObject(0));
+         if (element && report_id == element->getReportID()) {
+             handleDigitizerTransducerReport(stylus, timestamp, report_id);
++            // A pen report has no contact count, so the last touch's count would still apply
++            digitiser.current_contact_count = digitiser.report_count = digitiser.current_report = 1;
+         }
+     }
+ }
+@@ -533,8 +524,16 @@ IOReturn VoodooI2CMultitouchHIDEventDriver::parseDigitizerElement(IOHIDElement*
+                 for (int j = 0; j < sub_array->getCount(); j++) {
+                     IOHIDElement* sub_element = OSDynamicCast(IOHIDElement, sub_array->getObject(j));
+ 
+-                    if (sub_element->conformsTo(kHIDPage_Digitizer, kHIDUsage_Dig_DeviceMode))
++                    if (sub_element->conformsTo(kHIDPage_Digitizer, kHIDUsage_Dig_DeviceMode)) {
+                         digitiser.input_mode = sub_element;
++                    }
++                    // Function switch report (Windows PTP): surface switch 0x57, button switch 0x58
++                    else if (sub_element->getUsagePage() == kHIDPage_Digitizer && sub_element->getUsage() == 0x57) {
++                        digitiser.surface_switch = sub_element;
++                    }
++                    else if (sub_element->getUsagePage() == kHIDPage_Digitizer && sub_element->getUsage() == 0x58) {
++                        digitiser.button_switch = sub_element;
++                    }
+                 }
+             }
+         }
+@@ -587,6 +586,12 @@ IOReturn VoodooI2CMultitouchHIDEventDriver::parseDigitizerElement(IOHIDElement*
+             digitiser.input_mode = element;
+             continue;
+         }
++
++        // Latency Mode (Windows PTP), feature in the touchpad collection
++        if (element->getUsagePage() == kHIDPage_Digitizer && element->getUsage() == kHIDUsage_Dig_Latency_Mode) {
++            digitiser.latency_mode = element;
++            continue;
++        }
+     
+         if (element->conformsTo(kHIDPage_Digitizer, kHIDUsage_Dig_ContactCountMaximum)) {
+             digitiser.contact_count_maximum = element;
+@@ -866,6 +871,25 @@ IOReturn VoodooI2CMultitouchHIDEventDriver::setProperties(OSObject * properties)
+     OSDictionary* dict = OSDynamicCast(OSDictionary, properties);
+     
+     if (dict != NULL) {
++#ifdef VOODOOI2CHID_REPLAY
++        // Test builds only: feed raw input reports through the real driver
++        if (OSData* report = OSDynamicCast(OSData, dict->getObject("ReplayReport"))) {
++            if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
++                return kIOReturnNotPrivileged;
++            IOBufferMemoryDescriptor* buffer = IOBufferMemoryDescriptor::withBytes(report->getBytesNoCopy(), report->getLength(), kIODirectionInOut);
++            if (!buffer)
++                return kIOReturnNoMemory;
++            IOReturn result = hid_device->handleReport(buffer, kIOHIDReportTypeInput);
++            buffer->release();
++            return result;
++        }
++        if (dict->getObject("ReplayKey")) {
++            uint64_t now_abs, now_ns;
++            clock_get_uptime(&now_abs);
++            absolutetime_to_nanoseconds(now_abs, &now_ns);
++            return message(kKeyboardKeyPressTime, this, &now_ns);
++        }
++#endif
+         if (OSCollectionIterator* i = OSCollectionIterator::withCollection(dict)) {
+             while (OSSymbol* key = OSDynamicCast(OSSymbol, i->getNextObject())) {
+                 // System -> Preferences -> Accessibility -> Mouse & Trackpad -> Ignore built-in trackpad when mouse or wireless trackpad is present
+diff --git a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+index 60b9558..069cb7f 100644
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+@@ -46,6 +46,9 @@
+ // Allows pen, stylus, touchpad, or touchscreen to be parsed in parseElements
+ #define kHIDUsage_Dig_Any               0x00
+ 
++// Latency Mode feature of Windows Precision Touchpads (Digitizer page)
++#define kHIDUsage_Dig_Latency_Mode      0x60
++
+ // Message types defined by ApplePS2Keyboard
+ enum {
+     // from keyboard to mouse/touchpad
+@@ -74,6 +77,9 @@ class EXPORT VoodooI2CMultitouchHIDEventDriver : public IOHIDEventService {
+         
+         IOHIDElement*      contact_count = NULL;
+         IOHIDElement*      input_mode = NULL;
++        IOHIDElement*      surface_switch = NULL;
++        IOHIDElement*      button_switch = NULL;
++        IOHIDElement*      latency_mode = NULL;
+         IOHIDElement*      primaryButton = NULL;
+         IOHIDElement*      secondaryButton = NULL;
+         
+@@ -261,6 +267,10 @@ class EXPORT VoodooI2CMultitouchHIDEventDriver : public IOHIDEventService {
+     VoodooI2CMultitouchInterface* multitouch_interface;
+     bool should_have_interface = true;
+ 
++    // When a touchpad last reported three or more fingers. Three-finger drag keeps
++    // the left button down for a moment after those fingers lift.
++    static UInt64 last_three_finger_time;
++
+     virtual void forwardReport(VoodooI2CMultitouchEvent event, AbsoluteTime timestamp);
+     
+     /* Parses all matched elements
+diff --git a/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp b/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp
+index ddc5e7b..cf460ed 100644
+--- a/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp
+@@ -13,11 +13,36 @@ OSDefineMetaClassAndStructors(VoodooI2CPrecisionTouchpadHIDEventDriver, VoodooI2
+ 
+ void VoodooI2CPrecisionTouchpadHIDEventDriver::enterPrecisionTouchpadMode() {
+     UInt8 inputMode[] = { INPUT_MODE_TOUCHPAD };
+-    
++    OSData *value;
++
++    // Linux hid-multitouch sets Latency Mode to high (power saving) when the touchpad
++    // is closed, which happens at every shutdown, and the touchpad keeps it while it
++    // stays powered. Windows and Linux set it back to normal (0) when they start.
++    if (digitiser.latency_mode) {
++        UInt8 normal[] = { 0 };
++        value = OSData::withBytes(normal, sizeof(normal));
++        digitiser.latency_mode->setDataValue(value);
++        OSSafeReleaseNULL(value);
++    }
++
+     // Use setDataValue as it does not check for duplicate writes
+-    OSData *value = OSData::withBytes(inputMode, sizeof(inputMode));
++    value = OSData::withBytes(inputMode, sizeof(inputMode));
+     digitiser.input_mode->setDataValue(value);
+     OSSafeReleaseNULL(value);
++
++    // Some touchpads (e.g. Samsung Galaxy Book3 IMG4100) power up with surface and button
++    // reporting off and stay silent in PTP mode until the host turns them on, like Windows and Linux do.
++    UInt8 on[] = { 1 };
++    if (digitiser.surface_switch) {
++        value = OSData::withBytes(on, sizeof(on));
++        digitiser.surface_switch->setDataValue(value);
++        OSSafeReleaseNULL(value);
++    }
++    if (digitiser.button_switch) {
++        value = OSData::withBytes(on, sizeof(on));
++        digitiser.button_switch->setDataValue(value);
++        OSSafeReleaseNULL(value);
++    }
+     ready = true;
+ }
+ 
+@@ -39,9 +64,125 @@ bool VoodooI2CPrecisionTouchpadHIDEventDriver::handleStart(IOService* provider)
+ 
+     enterPrecisionTouchpadMode();
+ 
++    if (getVendorID() == 0x04F3 && getProductID() == 0x3101) {
++        numberpad_timer = thread_call_allocate(&VoodooI2CPrecisionTouchpadHIDEventDriver::numberpadHeld, this);
++        if (numberpad_timer)
++            numberpad_lock = IOLockAlloc();
++        setProperty("NumberPad", kOSBooleanFalse);
++    }
++
+     return true;
+ }
+ 
++void VoodooI2CPrecisionTouchpadHIDEventDriver::handleStop(IOService* provider) {
++    if (numberpad_timer) {
++        thread_call_cancel_wait(numberpad_timer);
++        thread_call_free(numberpad_timer);
++        numberpad_timer = nullptr;
++    }
++    super::handleStop(provider);
++    if (numberpad_lock) {
++        IOLockFree(numberpad_lock);
++        numberpad_lock = nullptr;
++    }
++}
++
++void VoodooI2CPrecisionTouchpadHIDEventDriver::forwardReport(VoodooI2CMultitouchEvent event, AbsoluteTime timestamp) {
++    if (!numberpad_lock) {
++        super::forwardReport(event, timestamp);
++        return;
++    }
++
++    int contacts = 0, x = 0, y = 0;
++    bool button = false;
++    for (int i = 0; i < event.contact_count; i++) {
++        VoodooI2CDigitiserTransducer* finger = OSDynamicCast(VoodooI2CDigitiserTransducer, event.transducers->getObject(i));
++        if (!finger)
++            break;
++        button |= finger->physical_button.value() != 0;
++        if (!finger->tip_switch.value())
++            continue;
++        if (!contacts++) {
++            x = finger->coordinates.x.value();
++            y = finger->coordinates.y.value();
++        }
++    }
++
++    uint64_t now, ns;
++    clock_get_uptime(&now);
++    absolutetime_to_nanoseconds(now, &ns);
++
++    NumberPad::Key key;
++    IOLockLock(numberpad_lock);
++    const bool was_armed = numberpad.armed;
++    const bool pass = numberpad.frame(contacts, button, x, y, ns, key);
++    if (numberpad.armed && !was_armed) {
++        uint64_t deadline;
++        nanoseconds_to_absolutetime(ns + NumberPad::Hold, &deadline);
++        thread_call_enter_delayed(numberpad_timer, deadline);
++    } else if (was_armed && !numberpad.armed) {
++        thread_call_cancel(numberpad_timer);
++    }
++    IOLockUnlock(numberpad_lock);
++
++    if (key.usage)
++        typeNumberpadKey(key, timestamp);
++    if (pass)
++        super::forwardReport(event, timestamp);
++}
++
++void VoodooI2CPrecisionTouchpadHIDEventDriver::numberpadHeld(thread_call_param_t owner, thread_call_param_t) {
++    auto self = static_cast<VoodooI2CPrecisionTouchpadHIDEventDriver*>(owner);
++    uint64_t now, ns;
++    clock_get_uptime(&now);
++    absolutetime_to_nanoseconds(now, &ns);
++
++    IOLockLock(self->numberpad_lock);
++    const bool switched = self->numberpad.held(ns);
++    const bool on = self->numberpad.on;
++    IOLockUnlock(self->numberpad_lock);
++
++    if (switched)
++        self->setNumberpadLight(on);
++}
++
++void VoodooI2CPrecisionTouchpadHIDEventDriver::setNumberpadLight(bool on) {
++    const UInt8 request[] = { 0x0D, 0x14, 0x03, static_cast<UInt8>(on), 0xAD };
++    IOBufferMemoryDescriptor* report = IOBufferMemoryDescriptor::withBytes(request, sizeof(request), kIODirectionInOut);
++    if (!report)
++        return;
++    IOReturn result = hid_device->setReport(report, kIOHIDReportTypeFeature, request[0]);
++    report->release();
++    if (result != kIOReturnSuccess)
++        IOLog("%s::%s NumberPad light request failed: 0x%x\n", getName(), name, result);
++    setProperty("NumberPad", on);
++}
++
++void VoodooI2CPrecisionTouchpadHIDEventDriver::typeNumberpadKey(NumberPad::Key key, AbsoluteTime timestamp) {
++    if (key.shift)
++        dispatchKeyboardEvent(timestamp, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardLeftShift, 1);
++    dispatchKeyboardEvent(timestamp, kHIDPage_KeyboardOrKeypad, key.usage, 1);
++    dispatchKeyboardEvent(timestamp, kHIDPage_KeyboardOrKeypad, key.usage, 0);
++    if (key.shift)
++        dispatchKeyboardEvent(timestamp, kHIDPage_KeyboardOrKeypad, kHIDUsage_KeyboardLeftShift, 0);
++}
++
++IOReturn VoodooI2CPrecisionTouchpadHIDEventDriver::message(UInt32 type, IOService* provider, void* argument) {
++    // Reports are ignored for a moment after a key, so the finger may leave the corner icon unseen.
++    // Not while the NumberPad is lit: digits are typed together with Tab, Enter and the arrow keys.
++    if (type == kKeyboardKeyPressTime && numberpad_lock) {
++        IOLockLock(numberpad_lock);
++        const bool lit = numberpad.on;
++        if (!lit)
++            numberpad.armed = false;
++        IOLockUnlock(numberpad_lock);
++        if (lit)
++            return kIOReturnSuccess;
++        thread_call_cancel(numberpad_timer);
++    }
++    return super::message(type, provider, argument);
++}
++
+ IOReturn VoodooI2CPrecisionTouchpadHIDEventDriver::parseElements(UInt32) {
+     return super::parseElements(kHIDUsage_Dig_TouchPad);
+ }
+@@ -52,6 +193,15 @@ IOReturn VoodooI2CPrecisionTouchpadHIDEventDriver::setPowerState(unsigned long w
+     if (!whichState) {
+         if (awake)
+             awake = false;
++        if (numberpad_lock) {
++            IOLockLock(numberpad_lock);
++            const bool lit = numberpad.on;
++            numberpad.reset();
++            IOLockUnlock(numberpad_lock);
++            thread_call_cancel(numberpad_timer);
++            if (lit)
++                setNumberpadLight(false);
++        }
+     } else {
+         if (!awake) {
+             IOSleep(10);
+diff --git a/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.hpp b/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.hpp
+index 7e027d7..e0af02b 100644
+--- a/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.hpp
++++ b/VoodooI2CHID/VoodooI2CPrecisionTouchpadHIDEventDriver.hpp
+@@ -17,6 +17,7 @@
+ #include <kern/clock.h>
+ 
+ #include "VoodooI2CMultitouchHIDEventDriver.hpp"
++#include "NumberPad.hpp"
+ 
+ #define kHIDUsage_Dig_Surface_Switch 0x57
+ #define kHIDUsage_Dig_Button_Switch 0x58
+@@ -50,6 +51,8 @@ class EXPORT VoodooI2CPrecisionTouchpadHIDEventDriver : public VoodooI2CMultitou
+     bool handleStart(IOService* provider) override;
+ 
+     /* @inherit */
++    IOReturn message(UInt32 type, IOService* provider, void* argument) override;
++
+     IOReturn setPowerState(unsigned long whichState, IOService* whatDevice) override;
+ 
+  protected:
+@@ -58,9 +61,26 @@ class EXPORT VoodooI2CPrecisionTouchpadHIDEventDriver : public VoodooI2CMultitou
+      * Overriden to only check for kHIDUsage_Dig_TouchPad
+      */
+     IOReturn parseElements(UInt32) override;
++
++    /*
++     * Overriden to take NumberPad taps out of the stream before macOS sees them
++     */
++    void forwardReport(VoodooI2CMultitouchEvent event, AbsoluteTime timestamp) override;
++
++    /* @inherit */
++    void handleStop(IOService* provider) override;
+  private:
+     bool ready = false;
+ 
++    /* NumberPad printed on the ELAN 04F3:3101 touchpad. The lock is null on every other touchpad. */
++    NumberPad numberpad;
++    IOLock* numberpad_lock = nullptr;
++    thread_call_t numberpad_timer = nullptr;
++
++    static void numberpadHeld(thread_call_param_t owner, thread_call_param_t);
++    void setNumberpadLight(bool on);
++    void typeNumberpadKey(NumberPad::Key key, AbsoluteTime timestamp);
++
+     /* Sends a report to the device to instruct it to enter Touchpad mode */
+     void enterPrecisionTouchpadMode();
+ };
+diff --git a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp
+index 8c35adf..93d2144 100755
+--- a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp
+@@ -8,13 +8,18 @@
+ 
+ #include "VoodooI2CTouchscreenHIDEventDriver.hpp"
+ 
++#include <IOKit/hid/AppleHIDUsageTables.h>
++#include <IOKit/hidsystem/IOHIDSystem.h>
++#include <IOKit/hidsystem/IOLLEvent.h>
++
+ #define super VoodooI2CMultitouchHIDEventDriver
+ 
+ /* Check if the first set of coordinates is within fat finger distance of the second set
+  */
+ static bool isCloseTo(IOFixed x, IOFixed y, IOFixed other_x, IOFixed other_y) {
+-   IOFixed diff_x = x - other_x;
+-   IOFixed diff_y = y - other_y;
++   // Squares of 16-bit distances overflow IOFixed
++   SInt64 diff_x = x - other_x;
++   SInt64 diff_y = y - other_y;
+    return  (diff_x * diff_x) +
+            (diff_y * diff_y) <
+            FAT_FINGER_ZONE;
+@@ -24,6 +29,80 @@ OSDefineMetaClassAndStructors(VoodooI2CTouchscreenHIDEventDriver, VoodooI2CMulti
+ 
+ // Override of VoodooI2CMultitouchHIDEventDriver
+ 
++IOReturn VoodooI2CTouchscreenHIDEventDriver::setProperties(OSObject* properties) {
++    OSDictionary* dict = OSDynamicCast(OSDictionary, properties);
++    OSArray* bounds = dict ? OSDynamicCast(OSArray, dict->getObject(kTouchDisplayBoundsKey)) : NULL;
++
++    if (!bounds)
++        return super::setProperties(properties);
++
++    if (bounds->getCount() != 4)
++        return kIOReturnBadArgument;
++
++    DisplayBounds new_bounds;
++    for (int i = 0; i < 4; i++) {
++        OSNumber* number = OSDynamicCast(OSNumber, bounds->getObject(i));
++        SInt32 value = number ? (SInt32)number->unsigned32BitValue() : SInt32(0x7fffffff);
++        if (value != (SInt16)value || (i >= 2 && value < 0))
++            return kIOReturnBadArgument;
++        new_bounds.value[i] = value;
++    }
++
++    display_bounds.packed = new_bounds.packed;
++    setProperty(kTouchDisplayBoundsKey, bounds);
++    return kIOReturnSuccess;
++}
++
++void VoodooI2CTouchscreenHIDEventDriver::postMouseEvent(AbsoluteTime timestamp, SInt32 type, const SInt32* location) {
++    IOHIDSystem* system = IOHIDSystem::instance();
++    if (!system)
++        return;
++
++    NXEventExt native {};
++    UInt64 nanoseconds;
++    absolutetime_to_nanoseconds(timestamp, &nanoseconds);
++    native.payload.type = type;
++    if (location) {
++        native.payload.location.x = location[0];
++        native.payload.location.y = location[1];
++    } else {
++        native.extension.flags = NX_EVENT_EXTENSION_LOCATION_INVALID;
++    }
++    native.payload.time = nanoseconds;
++    native.payload.service_id = getRegistryEntryID();
++    native.payload.flags = (SInt32)system->eventFlags();
++
++    IOHIDEvent* event = IOHIDEvent::vendorDefinedEvent(timestamp, kHIDPage_AppleVendor, kHIDUsage_AppleVendor_NXEvent, 0, (UInt8*)&native, sizeof(native));
++    if (event) {
++        dispatchEvent(event);
++        event->release();
++    }
++}
++
++void VoodooI2CTouchscreenHIDEventDriver::positionCursor(AbsoluteTime timestamp, IOFixed x, IOFixed y) {
++    // macOS applies digitizer coordinates to the display under the cursor. Put the cursor on this panel's
++    // display first. The framebuffer bounds here are in pixels, so user space supplies the desktop bounds.
++    DisplayBounds bounds;
++    bounds.packed = display_bounds.packed;
++    if (!bounds.value[2] || !bounds.value[3])
++        return;
++
++    SInt32 cursor[] = {
++        bounds.value[0] + (SInt32)((SInt64)min(max(x, 0), 65535) * (bounds.value[2] - 1) / 65535),
++        bounds.value[1] + (SInt32)((SInt64)min(max(y, 0), 65535) * (bounds.value[3] - 1) / 65535)
++    };
++
++    UInt64 now;
++    absolutetime_to_nanoseconds(timestamp, &now);
++    // macOS holds a dragged window for a moment after the fingers lift. Drop it where it is.
++    if (last_three_finger_time && now - last_three_finger_time < DRAG_RELEASE_TIME) {
++        last_three_finger_time = 0;
++        postMouseEvent(timestamp, NX_LMOUSEUP, NULL);
++    }
++
++    postMouseEvent(timestamp, NX_MOUSEMOVED, cursor);
++}
++
+ bool VoodooI2CTouchscreenHIDEventDriver::checkFingerTouch(AbsoluteTime timestamp, VoodooI2CMultitouchEvent event) {
+     absolutetime_to_nanoseconds(timestamp, &last_interaction_time);
+     
+@@ -56,6 +135,7 @@ bool VoodooI2CTouchscreenHIDEventDriver::checkFingerTouch(AbsoluteTime timestamp
+                 touch_start_time = last_interaction_time;
+                 touch_start_x = x;
+                 touch_start_y = y;
++                positionCursor(timestamp, x, y);
+             } else if (!is_dragging) {
+                 bool interaction_is_close_to_start = isCloseTo(x, y, touch_start_x, touch_start_y);
+ 
+@@ -144,6 +224,13 @@ bool VoodooI2CTouchscreenHIDEventDriver::checkStylus(AbsoluteTime timestamp, Voo
+     for (int index = 0, count = event.transducers->getCount(); index < count; index++) {
+         VoodooI2CDigitiserTransducer* transducer = OSDynamicCast(VoodooI2CDigitiserTransducer, event.transducers->getObject(index));
+ 
++        if (transducer->type == kDigitiserTransducerStylus && !transducer->in_range && stylus_buttons) {
++            // A fast lift takes the pen out of range while it still counts as pressed. Let go where it was.
++            stylus_buttons = HOVER;
++            dispatchDigitizerEventWithTiltOrientation(timestamp, transducer->secondary_id, transducer->type, 0x1, stylus_buttons, last_stylus_x, last_stylus_y);
++            return true;
++        }
++
+         if (transducer->type == kDigitiserTransducerStylus && transducer->in_range) {
+             VoodooI2CDigitiserStylus* stylus = (VoodooI2CDigitiserStylus*)transducer;
+             IOFixed x = ((stylus->coordinates.x.value() * 1.0f) / stylus->logical_max_x) * 65535;
+@@ -152,6 +239,14 @@ bool VoodooI2CTouchscreenHIDEventDriver::checkStylus(AbsoluteTime timestamp, Voo
+             IOFixed stylus_pressure = ((stylus->tip_pressure.value() * 1.0f) /stylus->pressure_physical_max) * 65535;
+             
+             checkRotation(&x, &y);
++
++            UInt64 now;
++            absolutetime_to_nanoseconds(timestamp, &now);
++            if (now - last_stylus_time > STYLUS_TIMEOUT)
++                positionCursor(timestamp, x, y);
++            last_stylus_time = now;
++            last_stylus_x = x;
++            last_stylus_y = y;
+             
+             if (stylus->barrel_switch.value() != HOVER && stylus->barrel_switch.value() != RIGHT_CLICK && (stylus->barrel_switch.value()-barrel_switch_offset) != RIGHT_CLICK)
+                 barrel_switch_offset = stylus->barrel_switch.value();
+@@ -268,8 +363,14 @@ void VoodooI2CTouchscreenHIDEventDriver::forwardReport(VoodooI2CMultitouchEvent
+         } else {
+             // Process single touch data
+             if (!checkStylus(timestamp, event)) {
+-                if (!checkFingerTouch(timestamp, event))
++                if (!checkFingerTouch(timestamp, event)) {
++                    // The panel reports the lift, so a tap does not have to wait for the watchdog
++                    if (is_finger_down && !drag_start_requested) {
++                        timer_source->cancelTimeout();
++                        fingerLift();
++                    }
+                     multitouch_interface->handleInterruptReport(event, timestamp);
++                }
+             }
+         }
+     }
+@@ -353,6 +454,7 @@ void VoodooI2CTouchscreenHIDEventDriver::scrollPosition(AbsoluteTime timestamp,
+     IOFixed cursor_y = (y+y2)/2;
+     
+     checkRotation(&cursor_x, &cursor_y);
++    positionCursor(timestamp, cursor_x, cursor_y);
+     
+     dispatchDigitizerEventWithTiltOrientation(timestamp, transducer->secondary_id, transducer->type, 0x1, HOVER, cursor_x, cursor_y);
+ 
+diff --git a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.hpp b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.hpp
+index 0963f07..79f7b3e 100755
+--- a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.hpp
++++ b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.hpp
+@@ -30,6 +30,11 @@
+ #define MULTITOUCH_TIMEOUT  250 * 1000000
+ #define FINGER_LIFT_DELAY   50 // milliseconds
+ #define DRAG_START_DELAY    50
++#define STYLUS_TIMEOUT      100 * 1000000
++#define DRAG_RELEASE_TIME   2000 * 1000000ULL
++
++// Desktop rectangle of this panel's display as [x, y, width, height] in points. Zero size turns it off.
++#define kTouchDisplayBoundsKey "TouchDisplayBounds"
+ 
+ #define HOVER       0x0
+ #define LEFT_CLICK  0x1
+@@ -57,6 +62,9 @@ class EXPORT VoodooI2CTouchscreenHIDEventDriver : public VoodooI2CMultitouchHIDE
+     
+     /* @inherit */
+     void handleStop(IOService* provider) override;
++
++    /* Accepts <kTouchDisplayBoundsKey> from user space */
++    IOReturn setProperties(OSObject* properties) override;
+     
+  protected:
+     /* The transducer is checked for stylus operation and pointer event dispatched.  x,y,z & pressure information is
+@@ -123,6 +131,19 @@ class EXPORT VoodooI2CTouchscreenHIDEventDriver : public VoodooI2CMultitouchHIDE
+     UInt64 last_interaction_time = 0;
+     UInt64 touch_start_time = 0;
+     UInt64 last_click_time = 0;
++    UInt64 last_stylus_time = 0;
++    IOFixed last_stylus_x = 0;
++    IOFixed last_stylus_y = 0;
++
++    // One aligned word, so a report never sees half of an update
++    union DisplayBounds {
++        UInt64 packed = 0;
++        SInt16 value[4];
++    } display_bounds;
++
++    /* Moves the cursor onto this panel's display before a new contact is dispatched */
++    void positionCursor(AbsoluteTime timestamp, IOFixed x, IOFixed y);
++    void postMouseEvent(AbsoluteTime timestamp, SInt32 type, const SInt32* location);
+     
+     /* Checks if a finger touch is single or multi and branches accordingly
+      *

@@ -1,0 +1,154 @@
+diff --git a/docs/BOOT-FLAGS.md b/docs/BOOT-FLAGS.md
+index 8b6c2c0..85f3639 100644
+--- a/docs/BOOT-FLAGS.md
++++ b/docs/BOOT-FLAGS.md
+@@ -82,6 +82,7 @@ From 0.8.0-alpha.2, `-itlawdliwm` turns on a same-channel listener on eligible I
+ | `-itlawdlamsdurx` | From 0.7.0-alpha.3: when an Apple device asks to pack several packets into one frame (A-MSDU) for its transfer to the Mac, the driver agrees, as a real Mac's receiver can. The card unpacks such frames itself. Tested with one iPhone, which asked every time; no clear speed change yet. `ITLAWDLAmsduRx` shows requests, answers and packed pieces received. The Mac packs its own frames only with `-itlawdlamsdutx` (below). Please report your iPhone → Mac speed with and without it |
+ | `-itlawdlamsdutx` | From 0.7.0-alpha.4: the Mac packs two packets into one frame (A-MSDU) when it sends to an Apple device that agreed to it, and the firmware turns it on for that device. Packing only happens when two frames for the same device are waiting; otherwise frames go one at a time as before. Tested here with one iPhone: hundreds of thousands of packed frames with no firmware crash, but no clear speed change, since frames already go out in groups (A-MPDU). `ITLAWDLAmsduTx` shows what happened |
+ | `-itlawdlrtgate` | Experimental (off by default, from 0.8.0-alpha.1): while `llw0` (Continuity Camera) data packets have moved within the last 5 s, bypasses the `awdl0` doze send gate (`awdlCoexGate`), keeps the TX pump on a 1 ms cadence, and submits single-frame TX on `EDCA_AC_VO` so RTCP/control packets are not held up to 450 ms. When no `llw0` traffic is flowing, `awdl0` / AirDrop behavior is unchanged. `ITLAWDLCoexRtGate`, `ITLAWDLCoexRtGateBypass`, and `ITLAWDLCoexRtGateVo` show activity |
++| `-itlawdlondemand` | Experimental (off by default): keeps the AWDL listener only while macOS has AWDL on, and for 5 s after. Without it the listener stays on its own channel when AirDrop is idle too, and the firmware time-shares the radio with it: on an AX201, idle ping to the router averaged about 20 ms, and 1.2 ms with the flag. While something uses AWDL, the listener works as before. AX200 and AX210 families only |
+ | `-itlawdlrtnoch6` | Experimental (off by default, from 0.8.0-alpha.1): while `llw0` (Continuity Camera) data packets have moved within the last 5 s and no Wi-Fi scan is running (and the station AP is not on channel 6), suppresses 2.4 GHz channel-6 discovery sessions and extends the 5 GHz AWDL listener plan across those slots to avoid off-channel frame drops during live video on cross-channel setups. Normal station AP beacon slots stay intact; when no `llw0` traffic is flowing, the scheduler is unchanged. `ITLAWDLSchedRtNoCh6` and `ITLAWDLSchedCh6SuppressedRealtime` show activity |
+ | `-itlschednosecond` | From 0.7.0-alpha.4, `itlawdlsched=1` also covers a second 5 GHz AirDrop channel, as a real Mac's radio does ([#45](https://github.com/retropineaple/ForbiddenItlwm/issues/45)): when macOS's plan names one beside the main channel (for example 44, for a nearby device that can't use 149), the listener switches there in those slots and back, sends to the devices that are there, tells other devices it's there, and answers their Block Ack requests. Frames for devices on the main channel wait during those slots. With only devices on 149 nearby, macOS's plan has no second channel and nothing changes. This flag turns it off and keeps the listener on the main channel, as in alpha.3. `ITLAWDLSchedSecond` shows the switches. Tested here only with a simulated second channel (see `itlsimsecond` below), not yet with a real device on 44. The test flags `-itlschedsecond`, `-itlschedsecondtx` and `-itlschedsecondsync` from the development builds are still read and turn their parts on without the scheduler set |
+ | `-btleadvnodupfilter` | From 0.7.0-alpha.1 (BTLEAdvFixup 0.9.5): BTLEAdvFixup turns off `bluetoothd`'s scan duplicate filter, so the Mac notices at once when the iPhone asks for a link, instead of up to about 10 s later |
+diff --git a/include/AWDLOnDemand.hpp b/include/AWDLOnDemand.hpp
+new file mode 100644
+index 0000000..a0455bf
+--- /dev/null
++++ b/include/AWDLOnDemand.hpp
+@@ -0,0 +1,23 @@
++#ifndef AWDL_ON_DEMAND_HPP
++#define AWDL_ON_DEMAND_HPP
++
++#include <stdint.h>
++
++namespace ItlAWDL {
++
++// -itlawdlondemand: whether the listener should exist. It follows macOS's own AWDL on/off, and stays a little after
++// the last "on", so a short off/on (or the first seconds after startup, while the country is learned) doesn't
++// remove and add it again.
++struct OnDemand {
++    static constexpr uint64_t kHoldUS = 5000000ULL;
++    uint64_t lastOnUS = 0;
++    bool wanted(bool macOSOn, uint64_t nowUS) {
++        if (macOSOn || !lastOnUS)
++            lastOnUS = nowUS;
++        return nowUS - lastOnUS < kHoldUS;
++    }
++};
++
++} // namespace ItlAWDL
++
++#endif
+diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+index 2e8a6b4..9399352 100644
+--- a/itlwm/hal_iwx/ItlIwx.cpp
++++ b/itlwm/hal_iwx/ItlIwx.cpp
+@@ -156,6 +156,7 @@ extern bool itlAWDLDefaults();
+ #include <AWDLFrameDump.hpp>
+ #include <AWDLBaTxRules.hpp>
+ #include <AWDLListenerWidth.hpp>
++#include <AWDLOnDemand.hpp>
+ #include <AWDLChainRssi.hpp>
+ #include <AWDLTxPass.hpp>
+ #include <AWDLServiceMerge.hpp>
+@@ -7616,6 +7617,11 @@ static bool awdlCoexSetupCurrent(int generation)
+     return awdlCoexSetupToken == awdlCoexToken && awdlCoexAdded && !awdlStopping && awdlCoexSetupGen == generation;
+ }
+ static bool awdlCoexWant = true;
++// -itlawdlondemand, experimental: keep the listener only while macOS has AWDL on. An idle listener on another channel
++// than the station's still makes the firmware time-share the radio, which adds up to 60 ms to Wi-Fi latency.
++static bool awdlCoexOnDemand;
++static ItlAWDL::OnDemand awdlCoexDemand;
++static uint64_t awdlCoexOnDemandTryUS;
+ static uint64_t awdlUnassocIdleSinceUS;
+ static constexpr uint64_t kAwdlUnassocIdleSettleUS = 500000ULL;
+ static constexpr uint64_t kAwdlUnassocDataScanHoldUS = 3000000ULL;
+@@ -10550,6 +10556,26 @@ awdlCoexTxTask(void *arg)
+         (void)that->awdlCoexListener(sc, true);
+     }
+ #endif
++    if (awdlCoexOnDemand && running) {
++        const int gen = sc->sc_generation;
++        const uint64_t now = awdlUptimeUS();
++        const bool added = awdlCoexAdded && awdlCoexGeneration == gen;
++        // Without a network (-itlawdlunassoc) there is no station to share the radio with, so it stays.
++        awdlCoexWant = awdlCoexDemand.wanted(itlAWDLSyncOn != 0, now) || ic->ic_state != IEEE80211_S_RUN;
++        if (ic->ic_state == IEEE80211_S_RUN && awdlCoexWant != added && now >= awdlCoexOnDemandTryUS &&
++            awdlCoexStationReadyGen == gen && awdlCoexStationTransitionGen != gen && awdlCoexBrokenGeneration != gen &&
++            awdlCoexAddingGen != gen && awdlCoexRemovingGen != gen && awdlCoexTxSettingUpGen != gen) {
++            awdlCoexOnDemandTryUS = now + 1000000ULL;
++            // As when leaving RUN: the scheduler's session goes before the binding it is on.
++            if (!awdlCoexWant)
++                (void)that->awdlSchedSpCancel(sc);
++            if (gen == sc->sc_generation && awdlCoexStationTransitionGen != gen && !awdlStopping &&
++                !(sc->sc_flags & IWX_FLAG_SHUTDOWN))
++                (void)that->awdlCoexListener(sc, awdlCoexWant);
++            if (awdlSchedSp)
++                awdlSchedSpPublish();   // nothing refreshes ITLAWDLSchedAwdlOff while there is no listener
++        }
++    }
+     if (running && !awdlStopping && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation)
+         that->awdlCoexRetarget(sc);
+     if (awdlSchedSp && awdlSchedSpOff && awdlSchedResumeAtUS && running && !awdlStopping && awdlCoexAdded &&
+@@ -10853,6 +10879,9 @@ awdlCoexTxTask(void *arg)
+                 nextMS = 1;
+             }
+         }
++        // Without the listener nothing above is due, and what it was waiting for when it went (a held send) stays set.
++        if (!awdlCoexAdded)
++            nextMS = kAwdlCoexTxPeriodMS;
+         timeout_add_msec(&awdlCoexTxTimer, nextMS);
+     }
+ }
+@@ -30567,6 +30596,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+             timeout_set(&awdlCoexTimer, awdlCoexCycleTimeout, sc);
+             timeout_add_sec(&awdlCoexTimer, awdlCoexCycleSecs);
+         }
++        awdlCoexOnDemand = awdlCoexTx && !awdlCoexCycleSecs &&
++            PE_parse_boot_argn("-itlawdlondemand", &dummy, sizeof(dummy));
+         uint32_t requestedCoexFilter = 0;
+         if (PE_parse_boot_argn("itlawdlcoexfilter", &requestedCoexFilter, sizeof(requestedCoexFilter)) &&
+             requestedCoexFilter <= 3)
+diff --git a/tests/awdl_on_demand.cpp b/tests/awdl_on_demand.cpp
+new file mode 100644
+index 0000000..61a25c8
+--- /dev/null
++++ b/tests/awdl_on_demand.cpp
+@@ -0,0 +1,24 @@
++#include <AWDLOnDemand.hpp>
++#include <cassert>
++
++int main() {
++    ItlAWDL::OnDemand d;
++    const uint64_t hold = ItlAWDL::OnDemand::kHoldUS;
++    uint64_t now = 40000000;
++    // The first look starts the hold even with AWDL off; then the listener goes and stays away.
++    assert(d.wanted(false, now));
++    assert(d.wanted(false, now + hold - 1));
++    assert(!d.wanted(false, now + hold));
++    assert(!d.wanted(false, now + 100 * hold));
++    // macOS turns AWDL on: wanted at once, for as long as it's on.
++    now += 100 * hold;
++    assert(d.wanted(true, now));
++    now += 10 * hold;
++    assert(d.wanted(true, now));
++    // A short off/on keeps it; a long off removes it.
++    assert(d.wanted(false, now + hold / 2));
++    assert(d.wanted(true, now + hold / 2));
++    assert(d.wanted(false, now + hold));
++    assert(!d.wanted(false, now + hold / 2 + hold));
++    return 0;
++}
+diff --git a/tools/test_awdl.py b/tools/test_awdl.py
+index 12b4e9b..d24bb47 100644
+--- a/tools/test_awdl.py
++++ b/tools/test_awdl.py
+@@ -7,7 +7,7 @@ import tempfile
+ 
+ root = Path(__file__).resolve().parents[1]
+ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
+-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_iwm_beacon", "awdl_iwm_roc", "awdl_iwm_transmit", "awdl_iwm_receive", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_sequences", "awdl_peer_slots", "awdl_amsdu", "bss_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_rtg_share", "awdl_real_time", "awdl_timeline", "awdl_chain_rssi", "awdl_peer_rssi_log", "awdl_stall_timeline", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_dropped_sessions", "awdl_election", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "btleadv_swirk", "btleadv_inquiry", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "station_tx_stats", "native_scan", "firmware_start"):
++    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_iwm_beacon", "awdl_iwm_roc", "awdl_iwm_transmit", "awdl_iwm_receive", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_sequences", "awdl_peer_slots", "awdl_amsdu", "bss_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_on_demand", "awdl_rtg_share", "awdl_real_time", "awdl_timeline", "awdl_chain_rssi", "awdl_peer_rssi_log", "awdl_stall_timeline", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_dropped_sessions", "awdl_election", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "btleadv_swirk", "btleadv_inquiry", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "station_tx_stats", "native_scan", "firmware_start"):
+         output = Path(directory) / name
+         subprocess.run([
+             "xcrun", "clang++", "-std=c++14",

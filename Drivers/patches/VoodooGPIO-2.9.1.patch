@@ -1,0 +1,11 @@
+--- a/VoodooGPIO/VoodooGPIOIntel.cpp
++++ b/VoodooGPIO/VoodooGPIOIntel.cpp
+@@ -569,7 +569,7 @@
+         struct intel_community *community = &communities[i];
+         IOVirtualAddress base = 0;
+ 
+-        base = communities->regs + communities->ie_offset;
++        base = community->regs + community->ie_offset;
+         for (unsigned int gpp = 0; gpp < community->ngpps; gpp++) {
+             writel(communityContexts[i].intmask[gpp], base + gpp * 4);
+         }
