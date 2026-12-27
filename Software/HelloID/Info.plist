@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>local.ux582.helloid</string>
+	<key>CFBundleName</key><string>HelloID</string>
+	<key>CFBundleExecutable</key><string>HelloID</string>
+	<key>CFBundleIconFile</key><string>HelloID</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>2.1</string>
+	<key>CFBundleVersion</key><string>2.1</string>
+	<key>LSMinimumSystemVersion</key><string>12.0</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSCameraUsageDescription</key><string>HelloID shows you the camera picture while it learns your face. No picture is saved.</string>
+</dict>
+</plist>
