@@ -41,7 +41,7 @@ Numbers in the source column are pull requests or issues at the original project
 | [RestrictEvents](https://github.com/acidanthera/RestrictEvents) 1.1.6 | macOS updates in System Settings |
 | [BlueToolFixup](https://github.com/acidanthera/BrcmPatchRAM) 2.7.3 for Tahoe, 2.6.9 before | Bluetooth with macOS's own driver |
 | [BTLEAdvFixup](https://github.com/retropineaple/ForbiddenItlwm) 0.9.15 | AirDrop over Bluetooth, on Tahoe and Ventura |
-| [AirportItlwm](https://github.com/OpenIntelWireless/itlwm) 2.3.0 | Wi-Fi for the older versions of macOS and Sonoma |
+| [AirportItlwm 2.3.0](https://github.com/OpenIntelWireless/itlwm/releases/tag/v2.3.0) | Wi-Fi for Catalina through Monterey and for Sonoma. OpenCore selects the 14.0 build through Sonoma 14.3 and the 14.4 build for later Sonoma versions. |
 | [IntelBluetoothInjector and IntelBTPatcher](https://github.com/OpenIntelWireless/IntelBluetoothFirmware) 2.4.0 | Bluetooth on older versions of macOS |
 | [XHCI-unsupported](https://github.com/RehabMan/OS-X-USB-Inject-All) 0.9.2 | The USB controller of this chipset |
 | `USBPorts.kext` | The USB port map of this laptop |
