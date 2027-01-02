@@ -1,0 +1,58 @@
+diff --git a/ForbiddenItlwm/AirportItlwmV2.cpp b/ForbiddenItlwm/AirportItlwmV2.cpp
+index 41a9e8b..96b509a 100644
+--- a/ForbiddenItlwm/AirportItlwmV2.cpp
++++ b/ForbiddenItlwm/AirportItlwmV2.cpp
+@@ -265,6 +265,9 @@ extern bool itlAWDLAwStartIwm(uint8_t *out36, uint64_t *nextInUS);
+ extern bool itlAWDLAwEndIwm(uint8_t *out, size_t length);
+ static bool (*itlAwStartBuilder)(uint8_t *, uint64_t *) = itlAWDLAwStart;
+ static bool (*itlAwEndBuilder)(uint8_t *, size_t) = itlAWDLAwEnd;
++// ItlIwm.cpp builds these only for the Tahoe and Sequoia kexts. Referenced in the others, they stay undefined
++// and the kext never loads.
++#ifdef AIRPORT_VTD
+ void itlAWDLBuildersUseIwm(bool use)
+ {
+     itlAwStartBuilder = use ? itlAWDLAwStartIwm : itlAWDLAwStart;
+@@ -277,6 +280,9 @@ static bool itlAWDLIwmActive()
+ {
+     return itlAwStartBuilder == itlAWDLAwStartIwm;
+ }
++#else
++static bool itlAWDLIwmActive() { return false; }
++#endif
+ static int itlAwStartState;   // 0 not read yet, 1 off, 2 on
+ static IOTimerEventSource *itlAwStartTimer;
+ static uint32_t itlAwStartPosted, itlAwStartIdle, itlAwStartWatch;
+@@ -4188,7 +4194,7 @@ static void itlAwStartCountRC(IOReturn rc)
+     }
+ }
+ 
+-#if defined(AIRPORT_WCL) || __IO80211_TARGET == __MAC_13_0
++#ifdef AIRPORT_WCL
+ // Only iwm routes the AW events through the controller: its builder runs on the driver's own
+ // work loop and the kernel's peer manager only hears the controller-level postMessage (this is
+ // what fixes "Did not get AW start event" on 9560). iwx stays on the interface's own postMessage.
+@@ -4200,7 +4206,7 @@ static void itlAwStartCountRC(IOReturn rc)
+ } while (0)
+ #else
+ // Sonoma's IO80211FamilyV2 headers expose no IO80211Controller postMessage(interface, ...)
+-// overload, so post on the AWDL interface object directly there.
++// overload and Ventura (22H730) doesn't export one, so post on the AWDL interface object directly there.
+ #define ITL_AW_POST(self, msg, data, len) do { \
+     if ((self)->fAWDLInterface) \
+         static_cast<ItlAWDLInterface *>((self)->fAWDLInterface)->postMessage((msg), (data), (len), false); \
+diff --git a/tools/build.py b/tools/build.py
+index 5889190..6e5f08f 100644
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -86,8 +86,9 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
+     defined=subprocess.run(['nm','-m',exe],capture_output=True,text=True,check=True).stdout
+     own={m.group(1) for m in re.finditer(r'\(__DATA,__const\) (?:non-)?external __ZTV(\d+[A-Za-z_]\w*)$',defined,re.M)}
+     undefined=subprocess.run(['nm','-u',exe],capture_output=True,text=True,check=True).stdout.split()
+-    missing=[u for u in undefined if any(u.startswith(('__ZN'+c,'__ZNK'+c)) for c in own)]
+-    if missing:print('--- undefined methods of this kext\'s own classes:\n'+'\n'.join(missing));raise SystemExit(1)
++    # Apple exports no plain C++ functions we use, so those are this kext's too (0.8.0-alpha.2 on Sonoma and Ventura).
++    missing=[u for u in undefined if re.match(r'__Z\d',u) or any(u.startswith(('__ZN'+c,'__ZNK'+c)) for c in own)]
++    if missing:print('--- undefined functions of this kext\'s own:\n'+'\n'.join(missing));raise SystemExit(1)
+     p=plistlib.loads((R/'ForbiddenItlwm/WCL/Info.plist').read_bytes())
+     def sub(v):
+         if isinstance(v,dict):return {k:sub(x) for k,x in v.items()}

@@ -1,0 +1,195 @@
+diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
+index 9399352..f02925c 100644
+--- a/itlwm/hal_iwx/ItlIwx.cpp
++++ b/itlwm/hal_iwx/ItlIwx.cpp
+@@ -6569,10 +6569,23 @@ out:
+     return err;
+ }
+ 
++// The interrupt that ends a wait needs the gate too, and another thread may have held it past the deadline.
++// True once per wait: sleep again, so that a pending interrupt gets in.
++bool ItlIwx::
++iwx_wait_late(int result, bool &late, AbsoluteTime &deadline)
++{
++    if (result != THREAD_TIMED_OUT || late)
++        return false;
++    late = true;
++    clock_interval_to_deadline(100, kMillisecondScale, reinterpret_cast<uint64_t *>(&deadline));
++    return true;
++}
++
+ int ItlIwx::
+ iwx_wait_notification(struct iwx_softc *sc, int *value, int bits, uint32_t milliseconds)
+ {
+     int generation = sc->sc_generation;
++    bool late = false;
+     AbsoluteTime deadline;
+     clock_interval_to_deadline(milliseconds, kMillisecondScale,
+         reinterpret_cast<uint64_t *>(&deadline));
+@@ -6580,6 +6593,8 @@ iwx_wait_notification(struct iwx_softc *sc, int *value, int bits, uint32_t milli
+         int result = getMainCommandGate()->commandSleep(value, deadline, THREAD_UNINT);
+         if (generation != sc->sc_generation)
+             return ENXIO;
++        if ((*value & bits) != bits && iwx_wait_late(result, late, deadline))
++            continue;
+         if (result != THREAD_AWAKENED && (*value & bits) != bits)
+             return (result == THREAD_TIMED_OUT) ? EWOULDBLOCK : EINTR;
+     }
+@@ -16879,6 +16894,7 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
+     unsigned int max_chunks = 1;
+     IOPhysicalSegment seg;
+     AbsoluteTime deadline;
++    bool late = false;
+ 
+     hcmd->resp_pkt = NULL;
+     if (dmaDetaching)       // every build (audit HL01)
+@@ -17079,6 +17095,8 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
+             int result = getMainCommandGate()->commandSleep(desc, deadline, THREAD_UNINT);
+             if (result != THREAD_AWAKENED) {
+                 if (txdata->flags & IWX_TXDATA_FLAG_CMD_PENDING) {
++                    if (iwx_wait_late(result, late, deadline))
++                        continue;
+                     err = (result == THREAD_TIMED_OUT) ? EWOULDBLOCK : EINTR;
+                     if (itlFwCrashRec && result == THREAD_TIMED_OUT) {
+                         ++itlFwCmdTimeouts;
+diff --git a/itlwm/hal_iwx/ItlIwx.hpp b/itlwm/hal_iwx/ItlIwx.hpp
+index baa85fd..4b9aa6c 100644
+--- a/itlwm/hal_iwx/ItlIwx.hpp
++++ b/itlwm/hal_iwx/ItlIwx.hpp
+@@ -405,6 +405,7 @@ public:
+     int iwx_phy_ctxt_cmd_v4(struct iwx_softc *, struct iwx_phy_ctxt *, uint8_t,
+             uint8_t, uint32_t, uint32_t);
+     int    iwx_send_cmd(struct iwx_softc *, struct iwx_host_cmd *);
++    bool   iwx_wait_late(int, bool &, AbsoluteTime &);
+     int    iwx_wait_notification(struct iwx_softc *, int *, int, uint32_t);
+     int    iwx_send_cmd_pdu(struct iwx_softc *, uint32_t, uint32_t, uint16_t,
+             const void *);
+diff --git a/tests/iwx_late_interrupt.py b/tests/iwx_late_interrupt.py
+new file mode 100644
+index 0000000..ff0ff7a
+--- /dev/null
++++ b/tests/iwx_late_interrupt.py
+@@ -0,0 +1,25 @@
++"""Run the real waits of ItlIwx for a notification and for a command against a gate that another thread holds past the
++deadline."""
++from pathlib import Path
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++cpp = (root / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
++
++
++def cut(start, end, after=0):
++    i = cpp.index(start, after)
++    return cpp[i:cpp.index(end, i) + len(end)]
++
++
++with tempfile.TemporaryDirectory(prefix="forbidden-late-") as d:
++    path = Path(d)
++    (path / "wait.inc").write_text(cut("bool ItlIwx::\niwx_wait_late(", "\n}\n") +
++                                   cut("int ItlIwx::\niwx_wait_notification(", "\n}\n"))
++    command = cpp.index("int ItlIwx::\niwx_send_cmd(struct")
++    (path / "command.inc").write_text(cut("        clock_interval_to_deadline(1, kSecondScale,", "\n        }\n", command))
++    prog = path / "test"
++    subprocess.run(["xcrun", "clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
++                    "-I", d, str(root / "tests/iwx_late_interrupt_host.cpp"), "-o", str(prog)], check=True)
++    subprocess.run([str(prog)], check=True, timeout=10)
+diff --git a/tests/iwx_late_interrupt_host.cpp b/tests/iwx_late_interrupt_host.cpp
+new file mode 100644
+index 0000000..c8cfad5
+--- /dev/null
++++ b/tests/iwx_late_interrupt_host.cpp
+@@ -0,0 +1,92 @@
++#include <algorithm>
++#include <cassert>
++#include <cerrno>
++#include <cstdint>
++
++using AbsoluteTime = uint64_t; // simulated milliseconds
++enum { THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1, THREAD_INTERRUPTED = 2, THREAD_UNINT = 0 };
++enum { kMillisecondScale = 1, kSecondScale = 1000, IWX_TXDATA_FLAG_CMD_PENDING = 4 };
++static const uint64_t never = UINT64_MAX;
++
++static uint64_t now, interruptAt, heldUntil, goneAt;
++static int generation, flag, sleeps;
++static bool interrupted;
++static struct { int flags; } slot;
++
++static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline) {
++    *deadline = now + uint64_t(interval) * scale;
++}
++
++struct IOCommandGate {
++    // The interrupt is handled only when it gets the gate. A sleeper whose time is up gets it first.
++    int commandSleep(void *, AbsoluteTime deadline, unsigned) {
++        ++sleeps;
++        const uint64_t free = std::max(now, heldUntil), handled = std::max(interruptAt, free);
++        const bool intime = handled <= deadline;
++        now = intime ? handled : std::max(deadline, free);
++        if (intime) { flag = 1; slot.flags = 0; }
++        if (now >= goneAt) ++generation;
++        return intime ? THREAD_AWAKENED : interrupted ? THREAD_INTERRUPTED : THREAD_TIMED_OUT;
++    }
++};
++
++struct iwx_softc { int &sc_generation = ::generation; };
++
++struct ItlIwx {
++    IOCommandGate gate;
++    bool itlFwCrashRec = true;
++    unsigned itlFwCmdTimeouts = 0, itlFwLastTimeoutCmd = 0;
++    uint64_t itlFwLastTimeoutUS = 0;
++    IOCommandGate *getMainCommandGate() { return &gate; }
++    uint64_t awdlUptimeUS() { return now * 1000; }
++    bool iwx_wait_late(int, bool &, AbsoluteTime &);
++    int iwx_wait_notification(iwx_softc *, int *, int, uint32_t);
++    int commandWait(iwx_softc *sc) {
++        const int generation = sc->sc_generation, code = 1;
++        int err = 0;
++        auto *txdata = &slot, *desc = &slot;
++        AbsoluteTime deadline;
++        bool late = false;
++#include "command.inc"
++        return generation == sc->sc_generation ? err : ENXIO;
++    }
++};
++
++#include "wait.inc"
++
++static ItlIwx driver;
++static iwx_softc sc;
++
++static void set(uint64_t interrupt, uint64_t held, uint64_t gone = never) {
++    now = 0; interruptAt = interrupt; heldUntil = held; goneAt = gone; flag = sleeps = generation = 0;
++    slot.flags = IWX_TXDATA_FLAG_CMD_PENDING; driver.itlFwCmdTimeouts = 0;
++}
++
++static int notification(uint64_t interrupt, uint64_t held, uint64_t gone = never) {
++    set(interrupt, held, gone);
++    return driver.iwx_wait_notification(&sc, &flag, 1, 3000);
++}
++
++static int command(uint64_t interrupt, uint64_t held, uint64_t gone = never) {
++    set(interrupt, held, gone);
++    return driver.commandWait(&sc);
++}
++
++int main() {
++    assert(notification(220, 0) == 0 && sleeps == 1);
++    assert(command(2, 0) == 0 && sleeps == 1);
++    // The card answered in time, but another thread held the gate for 5.3 s.
++    assert(notification(220, 5300) == 0 && now == 5300);
++    assert(command(2, 5300) == 0 && now == 5300 && !driver.itlFwCmdTimeouts);
++    // A card that never answers is still a timeout, 100 ms later than before.
++    assert(notification(never, 0) == EWOULDBLOCK && now == 3100 && sleeps == 2);
++    assert(notification(never, 5300) == EWOULDBLOCK && now == 5400);
++    assert(command(never, 0) == EWOULDBLOCK && now == 1100 && sleeps == 2 && driver.itlFwCmdTimeouts == 1);
++    // Detached or reset meanwhile.
++    assert(notification(never, 0, 3000) == ENXIO && sleeps == 1);
++    assert(command(never, 0, 1000) == ENXIO && sleeps == 1);
++    interrupted = true;
++    assert(notification(never, 0) == EINTR && sleeps == 1);
++    assert(command(never, 0) == EINTR && sleeps == 1);
++    return 0;
++}
